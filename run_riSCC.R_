@@ -1,4 +1,9 @@
-# Load data 
+
+library(prodlim)  # prodlim::Hist used in model_fg$terms
+library(riskRegression)
+
+
+# Load data
 data = read.csv('data/example.csv')
 years = 5 # Prediction horizon in years used for prediction
 results_path = paste0('results/predictions_', years, '_years.csv')
@@ -27,6 +32,8 @@ data$diameter_clean <- pmin(data$diameter_clean, 30)
 # Cap age at 100 and floor at 18
 data$age_clean <- pmax(pmin(data$age_clean, 100), 18)
 
+print(data)
+
 results = list()
 for (outcome in c('lr', 'itm', 'nm', 'dm', 'dsd')) {
     model_file = paste0('models/treat_', outcome, '_model_iptwfg.rds')
@@ -44,15 +51,17 @@ for (outcome in c('lr', 'itm', 'nm', 'dm', 'dsd')) {
         data[['excision_type']] <- factor(value - 1, levels = factor_levels[['excision_type']])
 
         # Confinterval using Cox
-        library(riskRegression)
-        risk = predictCox(model_cox, newdata = data, times = c(years * 365), se = TRUE)
+        risk = riskRegression::predictCox(model_cox, newdata = data, times = c(years * 365), se = TRUE)
         conf = confint(risk, level = 0.95)
 
         # Predict using Fine-Gray
-        library(prodlim)
         cif = predict(model_fg, data, c(years * 365), cause = 1)
-        results[[outcome]][[treatment[value]]] = list('upper' = pmin(1, cif + 1.96 * conf$survival.se), 'lower' = pmax(0, cif - 1.96 * conf$survival.se), 
-                                                      'cif' = cif, 'row_no' = seq_len(nrow(data)))
+        results[[outcome]][[treatment[value]]] = list(
+          'upper' = pmin(1, cif + 1.96 * conf$survival.se),
+          'lower' = pmax(0, cif - 1.96 * conf$survival.se),
+          'cif' = cif,
+          'row_no' = seq_len(nrow(data))
+        )
     }
 }
 print(results)

@@ -1,0 +1,205 @@
+
+library(prodlim)  # prodlim::Hist used in model_fg$terms
+library(riskRegression)
+
+
+# -----------------------------------------------------------------------------
+# Constants
+# -----------------------------------------------------------------------------
+CONFIDENCE_INTERVAL <- 0.95
+PREDICTION_YEARS <- 5
+PREDICTION_DAYS <- PREDICTION_YEARS * 365
+
+
+# -----------------------------------------------------------------------------
+# Enums
+# -----------------------------------------------------------------------------
+Gender <- list(
+  male = "0",
+  female = "1"
+)
+
+TumorDepthLevel <- list(
+  dermis = "0",
+  subcutaneous = "1",
+  below_subcutaneous = "2"
+)
+
+TumorDifferentiation <- list(
+  well = "0",
+  moderate = "1",
+  poor = "2"
+)
+
+
+TreatmentType <- list(
+  Mohs = "0",
+  Other = "1",
+  Excision = "2"
+)
+
+
+Outcome <- list(
+  lr = "Local Recurrence",
+  itm = "In-transit Metastasis",
+  nm = "Nodal Metastasis",
+  dm = "Distant Metastasis",
+  dsd = "Disease Specific Death"
+)
+
+
+# -----------------------------------------------------------------------------
+# Utils
+# -----------------------------------------------------------------------------
+parse_bool_value <- function(value) {
+  stopifnot(is.logical(value))
+
+  parsed_value <- ifelse(value == TRUE, "1", "0")
+
+  result <- factor(parsed_value, levels = c("0", "1"))
+  stopifnot(!is.na(result))
+
+  return(result)
+}
+
+
+parse_enum_value <- function(value, ..., choices) {
+  parsed_value <- factor(value, levels = choices)
+  stopifnot(!is.na(parsed_value))
+
+  return(parsed_value)
+}
+
+parse_data <- function(
+  ...,
+  age,
+  gender,
+  largest_diameter_cm,
+  tumor_depth_level,
+  tumor_differentiation,
+  has_lymphovascular_invasion,
+  has_perineural_invasion,
+  is_immunosuppressed,
+  is_on_head_or_neck,
+  is_recurrent
+) {
+  stopifnot(is.numeric(age))
+  parsed_age <- pmax(pmin(age, 100), 18)
+
+  stopifnot(is.numeric(largest_diameter_cm))
+  largest_diameter_mm <- largest_diameter_cm * 10
+  parsed_largest_diameter_mm <- pmin(largest_diameter_mm, 30)
+
+  result <- data.frame(
+    age_clean = parsed_age,
+    gender = parse_enum_value(gender, choices = Gender),
+    immunosuppressed_clean = parse_bool_value(is_immunosuppressed),
+    diameter_clean = parsed_largest_diameter_mm,
+    diff_cat_clean = parse_enum_value(tumor_differentiation, choices = TumorDifferentiation),
+    lvi = parse_bool_value(has_lymphovascular_invasion),
+    depth_3way = parse_enum_value(tumor_depth_level, choices = TumorDepthLevel),
+    pni_binary = parse_bool_value(has_perineural_invasion),
+    head_or_neck = parse_bool_value(is_on_head_or_neck),
+    initial_recurrent = parse_bool_value(is_recurrent)
+  )
+
+  return(result)
+}
+
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+riscc_calculator <- function(source_data) {
+  data <- do.call(parse_data, source_data)
+
+  results <- list()
+
+  for (outcome_key in names(Outcome)) {
+    outcome_label <- Outcome[[outcome_key]]
+
+    cox_model_file <- paste0('models/treat_', outcome_key, '_model_iptwcox.rds')
+    fg_model_file <- paste0('models/treat_', outcome_key, '_model_iptwfg.rds')
+
+    # Load saved model
+    model_cox <- readRDS(file = 'riSCC/data/itm_iptwcox.rda')
+    model_fg <- readRDS(file = fg_model_file)
+
+    model_cox$weights <- 1
+    model_cox$var <- model_cox$naive.var
+    model_cox$naive.var <- NULL
+
+    # treatment <- c('Mohs/PDMA', 'Other', 'WLE')
+    outcome_results <- list()
+
+    # for (value in seq_along(treatment)){
+    for (treatment_label in names(TreatmentType)) {
+      treatment_type <- TreatmentType[[treatment_label]]
+
+      data[['excision_type']] <- parse_enum_value(treatment_type, choices = TreatmentType)
+
+      # Confinterval using Cox
+      risk <- riskRegression::predictCox(
+        model_cox,
+        newdata = data,
+        times = PREDICTION_DAYS,
+        se = TRUE
+      )
+
+      conf <- confint(risk, level = CONFIDENCE_INTERVAL)
+
+      # Predict using Fine-Gray
+      cif <- predict(
+        model_fg,
+        newdata = data,
+        times = PREDICTION_DAYS,
+        cause = 1
+      )
+
+      standard_error <- (1 + CONFIDENCE_INTERVAL) * conf$survival.se
+
+      outcome_results[[treatment_label]] <- list(
+        cif = cif,
+        upper = pmin(1, cif + standard_error),
+        lower = pmax(0, cif - standard_error)
+      )
+    }
+
+    results[[outcome_label]] <- outcome_results
+  }
+
+  results_df <- do.call(rbind, lapply(names(results), function(outcome_key) {
+    outcome_results <- results[[outcome_key]]
+
+    do.call(rbind, lapply(names(outcome_results), function(treatment_key) {
+      treatment_result <- outcome_results[[treatment_key]]
+
+      treatment_result_df <- data.frame(
+        outcome = outcome_key,
+        treatment = treatment_key,
+        upper = treatment_result$upper,
+        lower = treatment_result$lower,
+        cif = treatment_result$cif
+      )
+
+      return(treatment_result_df)
+    }))
+  }))
+
+  return(results_df)
+}
+
+riscc_calculator(
+  list(
+    age=65,
+    gender="0",
+    largest_diameter_cm = 1.0,
+    tumor_depth_level = "1",
+    tumor_differentiation = "1",
+    has_lymphovascular_invasion = TRUE,
+    has_perineural_invasion = FALSE,
+    is_immunosuppressed = FALSE,
+    is_on_head_or_neck = FALSE,
+    is_recurrent = FALSE
+  )
+)
